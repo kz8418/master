@@ -1,7 +1,7 @@
 /**
  * 华住会每日签到（Quantumult X）
  * Copyright (C) 2026 
- * Copyright (C) 2026 d539834401 — Quantumult X adaptation
+ * Copyright (C) 2026 Quantumult X adaptation
  * SPDX-License-Identifier: GPL-3.0-only
  * License: licenses/huazhu-GPL-3.0.txt
  * 
