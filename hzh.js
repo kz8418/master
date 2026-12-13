@@ -1,695 +1,308 @@
-/*
-【华住会】@evilbutcher
+/**
+ * 华住会每日签到（Quantumult X）
+ * Copyright (C) 2026 Dimlitter
+ * Copyright (C) 2026 d539834401 — Quantumult X adaptation
+ * SPDX-License-Identifier: GPL-3.0-only
+ * License: licenses/huazhu-GPL-3.0.txt
+ * 
+ * 开启重写和 MitM，打开华住会 App/微信小程序签到页。
+ * 从 Cookie 保存 userToken；收到通知后关闭抓取规则，手动运行任务验证。
+ * 单账号：huazhu_signin_token；可选多账号：huazhu_signin_tokens，以 & 或换行分隔。
+ * 登录凭据只保存在本机 $prefs。多账号列表优先，抓取不会覆盖该列表。
+ * 签到前后查询状态；429/5xx/网络异常最多短重试一次，长 Retry-After 留待下次运行。
+ * 续发 userToken 仅在服务器实际返回 Set-Cookie 时保存，不保证自动续期。
+ * 此移植经过模拟 QX 测试，尚未使用真实账号验证。
+ *重写  ^https:\/\/appgw\.huazhu\.com\/game\/(?:sign_header|sign_in)(?:\?.*)?$ url script-request-header huazhu_signin.js
+ *重写  ^https:\/\/hweb-personalcenter\.huazhu\.com\/login\/autoLogin(?:\?.*)?$ url script-request-header huazhu_signin.js
 
-【仓库地址】https://github.com/evilbutcher/Quantumult_X/tree/master（欢迎star🌟）
+const SCRIPT_NAME = "华住会签到";
+const STORE_TOKEN = "huazhu_signin_token";
+const STORE_TOKENS = "huazhu_signin_tokens";
+const STORE_UA = "huazhu_signin_user_agent";
+const API_BASE = "https://appgw.huazhu.com";
+const DEFAULT_UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114 Mobile Safari/537.36";
+const TASK_BUDGET_MS = 45000;
+const REQUEST_TIMEOUT_MS = 8000;
+const MAX_RETRY_WAIT_MS = 3000;
+const RETRY_STATUSES = [429, 500, 502, 503, 504];
+const secrets = [];
+let deadline = 0;
+let finished = false;
 
-【BoxJs】https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/evilbutcher.boxjs.json
+function finish() {
+  if (finished) return;
+  finished = true;
+  $done({});
+}
 
-【致谢】
-感谢Peng-YM的OpenAPI.js！
+function safeText(value) {
+  let text = String(value === undefined || value === null ? "" : value);
+  secrets.forEach(function (token) { text = text.split(token).join("[REDACTED]"); });
+  return text.replace(/(userToken\s*[=:]\s*)[^;,\s"']+/gi, "$1[REDACTED]")
+    .replace(/[\r\n]+/g, " ").slice(0, 180);
+}
 
-⚠️【免责声明】
-------------------------------------------
-1、此脚本仅用于学习研究，不保证其合法性、准确性、有效性，请根据情况自行判断，本人对此不承担任何保证责任。
-2、由于此脚本仅用于学习研究，您必须在下载后 24 小时内将所有内容从您的计算机或手机或任何存储设备中完全删除，若违反规定引起任何事件本人对此均不负责。
-3、请勿将此脚本用于任何商业或非法目的，若违反规定请自行对此负责。
-4、此脚本涉及应用与本人无关，本人对因此引起的任何隐私泄漏或其他后果不承担任何责任。
-5、本人对任何脚本引发的问题概不负责，包括但不限于由脚本错误引起的任何损失和损害。
-6、如果任何单位或个人认为此脚本可能涉嫌侵犯其权利，应及时通知并提供身份证明，所有权证明，我们将在收到认证文件确认后删除此脚本。
-7、所有直接或间接使用、查看此脚本的人均应该仔细阅读此声明。本人保留随时更改或补充此声明的权利。一旦您使用或复制了此脚本，即视为您已接受此免责声明。
+function notify(subtitle, body) {
+  $notify(SCRIPT_NAME, subtitle, body);
+}
 
+function failure(kind, message) {
+  const error = new Error(message);
+  error.kind = kind;
+  return error;
+}
 
-【使用说明】
-手动签到获取Cookie即可使用。
+function header(headers, name) {
+  const key = Object.keys(headers || {}).find(function (key) {
+    return key.toLowerCase() === name.toLowerCase();
+  });
+  return key === undefined ? "" : headers[key];
+}
 
-【Surge】
------------------
-[Script]
-华住会获取签到Cookie = type=http-request, pattern = https:\/\/hweb-mbf\.huazhu\.com\/api\/signIn, script-path=https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/check_in/hzh/hzh.js, requires-body=false
-华住会 = type=cron,cronexp=5 0 * * *,script-path=https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/check_in/hzh/hzh.js
+function validToken(token) {
+  return !!token && !/[^\x21-\x7e]|[;,&"\\]/.test(token);
+}
 
-【Loon】
------------------
-[Script]
-http-request https:\/\/hweb-mbf\.huazhu\.com\/api\/signIn tag=华住会获取签到Cookie, script-path=https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/check_in/hzh/hzh.js, requires-body=false
-cron "5 0 * * *" script-path=https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/check_in/hzh/hzh.js, tag=华住会
+function cookieToken(cookie) {
+  const match = String(cookie || "").match(/(?:^|;\s*)userToken=([^;]*)/i);
+  const token = match ? match[1].trim() : "";
+  return validToken(token) ? token : "";
+}
 
-【Quantumult X】
------------------
-[rewrite_local]
-https:\/\/hweb-mbf\.huazhu\.com\/api\/signIn url script-request-header https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/check_in/hzh/hzh.js
-
-[task_local]
-5 0 * * * https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/check_in/hzh/hzh.js, tag=华住会
-
-【All App MitM】
-hostname = hweb-mbf.huazhu.com
-
-【Icon】
-透明：https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/picture/hzh_tran.png
-彩色：https://raw.githubusercontent.com/evilbutcher/Quantumult_X/master/picture/hzh.png
-*/
-
-const $ = new API("hzh", true);
-const ERR = MYERR();
-$.cookie = $.read("evil_hzhCookie");
-$.usertoken = $.read("evil_hzhUserToken");
-
-!(async () => {
-  if (typeof $request != "undefined") {
-    getCookie();
+function captureToken() {
+  const url = String($request.url || "");
+  const method = String($request.method || "GET").toUpperCase();
+  if (method === "OPTIONS" || !/^https:\/\/(?:appgw\.huazhu\.com\/game\/(?:sign_header|sign_in)|hweb-personalcenter\.huazhu\.com\/login\/autoLogin)(?:\?.*)?$/i.test(url)) return;
+  const token = cookieToken(header($request.headers, "cookie"));
+  if (!token) {
+    console.log("[华住会] 请求已命中，但 Cookie 中没有 userToken；请进入签到页。");
     return;
   }
-  if ($.cookie != undefined && $.usertoken != undefined) {
-    await checkin();
-    await checkinfo();
-    /*for (var i = 1; i < 4; i++) {
-      await checkprize(i);
-    }
-    if ($.prizeid.length != 0) {
-      for (var j = 0; j < $.prizeid.length; j++) {
-        await getprize($.prizeid[j]);
-      }
-    }*/
-    showmsg();
+  const previous = $prefs.valueForKey(STORE_TOKEN);
+  if (!$prefs.setValueForKey(token, STORE_TOKEN)) {
+    notify("Token保存失败 ❌", "本机存储写入失败，请重新获取。");
+    return;
+  }
+  const userAgent = String(header($request.headers, "user-agent") || "");
+  if (userAgent && !/[\r\n]/.test(userAgent)) $prefs.setValueForKey(userAgent, STORE_UA);
+  if (previous !== token) {
+    const multi = String($prefs.valueForKey(STORE_TOKENS) || "").trim();
+    notify("Token获取成功 ✅", multi
+      ? "已保存单账号Token；任务仍优先使用手动多账号列表。"
+      : "已保存到本机，请关闭抓取规则并手动运行一次签到任务。");
+  }
+}
+
+function readStore() {
+  const multi = String($prefs.valueForKey(STORE_TOKENS) || "");
+  const key = multi.trim() ? STORE_TOKENS : STORE_TOKEN;
+  const raw = String($prefs.valueForKey(key) || "");
+  const tokens = raw.split(/[&\r\n]+/).map(function (token) { return token.trim(); })
+    .filter(function (token, index, all) { return token && all.indexOf(token) === index; });
+  tokens.forEach(function (token) { secrets.push(token); });
+  if (tokens.some(function (token) { return !validToken(token); })) {
+    throw failure("config", "本地Token格式不正确，请只填写 userToken 的值；多账号用 & 或换行分隔。");
+  }
+  const userAgent = String($prefs.valueForKey(STORE_UA) || "");
+  return { key: key, raw: raw, tokens: tokens, userAgent: userAgent && !/[\r\n]/.test(userAgent) ? userAgent : DEFAULT_UA };
+}
+
+function refreshedToken(headers) {
+  const value = header(headers, "set-cookie");
+  const cookies = Array.isArray(value) ? value : [value];
+  for (let index = 0; index < cookies.length; index += 1) {
+    const match = String(cookies[index] || "").match(/(?:^|[,;]\s*)userToken=([^;,\s]+)/i);
+    if (match && validToken(match[1])) return match[1];
+  }
+  return "";
+}
+
+function saveRenewedToken(response, account, store) {
+  const token = response.freshToken;
+  if (!token || token === account.token) return;
+  secrets.push(token);
+  account.token = token;
+  // 不覆盖任务执行期间被用户/抓取脚本修改过的凭据。
+  if (String($prefs.valueForKey(store.key) || "") !== store.raw) {
+    console.log("[华住会] 本地凭据已变化，未覆盖；本次继续使用服务器续发Token。");
+    return;
+  }
+  const next = store.tokens.slice();
+  next[account.index] = token;
+  const raw = next.join("&");
+  if ($prefs.setValueForKey(raw, store.key)) {
+    store.tokens = next;
+    store.raw = raw;
+    console.log("[华住会] 已保存服务器续发Token。");
   } else {
-    $.notify("华住会", "", "❌ 请先获取Cookie");
+    account.notes.push("服务器续发Token未能保存，请重新抓取登录凭据。");
   }
-})()
-  .catch((err) => {
-    if (err instanceof ERR.ParseError) {
-      $.notify("华住会", "❌ 解析数据出现错误", err.message);
-    } else if (err instanceof ERR.EventError) {
-      $.notify("华住会", "❌ 请尝试重新获取Cookie", err.message);
-    } else {
-      $.notify(
-        "华住会",
-        "❌ 出现错误",
-        JSON.stringify(err, Object.getOwnPropertyNames(err))
-      );
-    }
-  })
-  .finally(() => $.done());
+}
 
-function checkin() {
-  var date = new Date();
-  var strDate = date.getDate();
-  if (strDate >= 0 && strDate <= 9) {
-    strDate = "0" + strDate;
-  }
-  var body = `state=1&day=${strDate}`;
-  const url = `https://hweb-mbf.huazhu.com/api/signIn`;
-  const headers = {
-    Connection: `keep-alive`,
-    "Accept-Encoding": `gzip, deflate, br`,
-    "Client-Platform": `APP-IOS`,
-    "Content-Type": `application/x-www-form-urlencoded`,
-    Origin: `https://campaign.huazhu.com`,
-    "User-Agent": `HUAZHU/ios/iPhone12,1/14.6/8.0.70/HUAZHU/ios/iPhone12,1/14.6/8.0.70/HUAZHU/ios/iPhone12,1/14.6/8.0.70/HUAZHU/ios/iPhone12,1/14.6/8.0.70/Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`,
-    "User-Token": $.usertoken,
-    Cookie: $.cookie,
-    Host: `hweb-mbf.huazhu.com`,
-    Referer: `https://campaign.huazhu.com/points-shop/`,
-    "Accept-Language": `zh-cn`,
-    Accept: `application/json, text/plain, */*`,
-  };
-  const myRequest = {
-    url: url,
-    headers: headers,
-    body: body,
-  };
-  return $.http.post(myRequest).then((response) => {
-    if (response.statusCode == 200) {
-      if (JSON.parse(response.body).message == "fail") {
-        throw new ERR.EventError("服务器返回数据错误，请重新获取Cookie");
-      } else {
-        $.data = JSON.parse(response.body).content;
-        $.log($.data);
-      }
-    } else {
-      $.error(JSON.stringify(response));
-      throw new ERR.ParseError("签到错误，请检查日志，稍后再试");
-    }
+function remainingTime() {
+  return deadline - Date.now();
+}
+
+function timedFetch(options) {
+  const timeout = Math.min(REQUEST_TIMEOUT_MS, remainingTime());
+  if (timeout < 1000) return Promise.reject(failure("budget", "执行时间不足，请稍后手动运行未完成的账号。"));
+  return new Promise(function (resolve, reject) {
+    let settled = false;
+    const timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      reject(failure("network", "请求超时，请在App核对签到状态后重试。"));
+    }, timeout);
+    Promise.resolve().then(function () { return $task.fetch(options); }).then(function (response) {
+      if (settled) return;
+      settled = true;
+      if (typeof clearTimeout === "function") clearTimeout(timer);
+      resolve(response);
+    }, function () {
+      if (settled) return;
+      settled = true;
+      if (typeof clearTimeout === "function") clearTimeout(timer);
+      reject(failure("network", "网络请求失败，请稍后重试。"));
+    });
   });
 }
 
-function checkinfo() {
-  const url2 = `https://hweb-mbf.huazhu.com/api/singInIndex`;
-  const headers2 = {
-    Origin: `https://campaign.huazhu.com`,
-    Cookie: $.cookie,
-    "Client-Platform": `APP-IOS`,
-    Connection: `keep-alive`,
-    Accept: `application/json, text/plain, */*`,
-    "User-Token": $.usertoken,
-    Host: `hweb-mbf.huazhu.com`,
-    "User-Agent": `HUAZHU/ios/iPhone12,1/14.6/8.0.70/HUAZHU/ios/iPhone12,1/14.6/8.0.70/HUAZHU/ios/iPhone12,1/14.6/8.0.70/HUAZHU/ios/iPhone12,1/14.6/8.0.70/Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`,
-    Referer: `https://campaign.huazhu.com/points-shop/`,
-    "Accept-Language": `zh-cn`,
-    "Accept-Encoding": `gzip, deflate, br`,
-  };
-
-  const myRequest2 = {
-    url: url2,
-    headers: headers2,
-  };
-  return $.http.get(myRequest2).then((response) => {
-    if (response.statusCode == 200) {
-      if (JSON.parse(response.body).message == "fail") {
-        throw new ERR.EventError("服务器返回数据错误，请重新获取Cookie");
-      } else {
-        $.datainfo = JSON.parse(response.body).content;
-        $.log($.datainfo);
-      }
-    } else {
-      $.error(JSON.stringify(response));
-      throw new ERR.ParseError("查询签到错误，请检查日志，稍后再试");
-    }
-  });
+function retryDelay(headers) {
+  const value = String(header(headers, "retry-after") || "").trim();
+  let milliseconds = 1000;
+  if (/^\d+$/.test(value)) milliseconds = Math.max(milliseconds, Number(value) * 1000);
+  else if (value && !Number.isNaN(Date.parse(value))) milliseconds = Math.max(milliseconds, Date.parse(value) - Date.now());
+  return milliseconds <= MAX_RETRY_WAIT_MS ? milliseconds : null;
 }
 
-function showmsg() {
-  count = $.datainfo.signInCount;
-  if ($.data.isSign != null && $.data.isSign == true) {
-    $.notify("华住会", "今日已签到🎉", `累计签到${count}天！`);
-  } else if ($.data.isSign != null && $.data.isSign == false) {
-    point = $.data.point;
-    $.notify("华住会", "签到成功🎉", `获得${point}积分，累计签到${count}天！`);
-  }
-}
-
-function MYERR() {
-  class ParseError extends Error {
-    constructor(message) {
-      super(message);
-      this.name = "ParseError";
-    }
-  }
-  class EventError extends Error {
-    constructor(message) {
-      super(message);
-      this.name = "EventError";
-    }
-  }
-  return {
-    ParseError,
-    EventError,
-  };
-}
-
-function getCookie() {
-  if (
-    $request &&
-    $request.method != "OPTIONS" &&
-    $request.url.match(/api\/signIn/)
-  ) {
-    const cookie = $request.headers["Cookie"];
-    $.log(cookie);
-    $.write(cookie, "evil_hzhCookie");
-    const usertoken = $request.headers["User-Token"];
-    $.log(usertoken);
-    $.write(usertoken, "evil_hzhUserToken");
-    $.notify("华住会", "", "获取签到Cookie成功🎉");
-  }
-}
-
-/**
- * OpenAPI
- * @author: Peng-YM
- * https://github.com/Peng-YM/QuanX/blob/master/Tools/OpenAPI/README.md
- */
-function ENV() {
-  const isQX = typeof $task !== "undefined";
-  const isLoon = typeof $loon !== "undefined";
-  const isSurge = typeof $httpClient !== "undefined" && !isLoon;
-  const isJSBox = typeof require == "function" && typeof $jsbox != "undefined";
-  const isNode = typeof require == "function" && !isJSBox;
-  const isRequest = typeof $request !== "undefined";
-  const isScriptable = typeof importModule !== "undefined";
-  return {
-    isQX,
-    isLoon,
-    isSurge,
-    isNode,
-    isJSBox,
-    isRequest,
-    isScriptable,
-  };
-}
-
-function HTTP(
-  defaultOptions = {
-    baseURL: "",
-  }
-) {
-  const { isQX, isLoon, isSurge, isScriptable, isNode } = ENV();
-  const methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"];
-  const URL_REGEX =
-    /https?:\/\/(www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)/;
-
-  function send(method, options) {
-    options =
-      typeof options === "string"
-        ? {
-            url: options,
-          }
-        : options;
-    const baseURL = defaultOptions.baseURL;
-    if (baseURL && !URL_REGEX.test(options.url || "")) {
-      options.url = baseURL ? baseURL + options.url : options.url;
-    }
-    if (options.body && options.headers && !options.headers["Content-Type"]) {
-      options.headers["Content-Type"] = "application/x-www-form-urlencoded";
-    }
-    options = {
-      ...defaultOptions,
-      ...options,
-    };
-    const timeout = options.timeout;
-    const events = {
-      ...{
-        onRequest: () => {},
-        onResponse: (resp) => resp,
-        onTimeout: () => {},
-      },
-      ...options.events,
-    };
-
-    events.onRequest(method, options);
-
-    let worker;
-    if (isQX) {
-      worker = $task.fetch({
-        method,
-        ...options,
+async function requestApi(path, account, store) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let response;
+    try {
+      response = await timedFetch({
+        url: API_BASE + path,
+        method: "GET",
+        headers: {
+          Cookie: "userToken=" + account.token,
+          "User-Agent": store.userAgent,
+          Referer: "https://cdn.huazhu.com/hzapp-signinfe/",
+          Origin: "https://cdn.huazhu.com",
+          Accept: "application/json, text/plain, */*"
+        },
+        opts: { redirection: false, "auto-cookie": false }
       });
-    } else if (isLoon || isSurge || isNode) {
-      worker = new Promise((resolve, reject) => {
-        const request = isNode ? require("request") : $httpClient;
-        request[method.toLowerCase()](options, (err, response, body) => {
-          if (err) reject(err);
-          else
-            resolve({
-              statusCode: response.status || response.statusCode,
-              headers: response.headers,
-              body,
-            });
-        });
-      });
-    } else if (isScriptable) {
-      const request = new Request(options.url);
-      request.method = method;
-      request.headers = options.headers;
-      request.body = options.body;
-      worker = new Promise((resolve, reject) => {
-        request
-          .loadString()
-          .then((body) => {
-            resolve({
-              statusCode: request.response.statusCode,
-              headers: request.response.headers,
-              body,
-            });
-          })
-          .catch((err) => reject(err));
-      });
+    } catch (error) {
+      if (error.kind !== "network" || attempt !== 0 || remainingTime() < 2000) throw error;
+      await new Promise(function (resolve) { setTimeout(resolve, 1000); });
+      continue;
     }
-
-    let timeoutid;
-    const timer = timeout
-      ? new Promise((_, reject) => {
-          timeoutid = setTimeout(() => {
-            events.onTimeout();
-            return reject(
-              `${method} URL: ${options.url} exceeds the timeout ${timeout} ms`
-            );
-          }, timeout);
-        })
-      : null;
-
-    return (
-      timer
-        ? Promise.race([timer, worker]).then((res) => {
-            clearTimeout(timeoutid);
-            return res;
-          })
-        : worker
-    ).then((resp) => events.onResponse(resp));
+    const status = Number(response.statusCode || response.status || 0);
+    if (RETRY_STATUSES.indexOf(status) !== -1) {
+      const wait = retryDelay(response.headers);
+      if (attempt === 0 && wait !== null && remainingTime() > wait + 1000) {
+        await new Promise(function (resolve) { setTimeout(resolve, wait); });
+        continue;
+      }
+      throw failure("http", "HTTP " + status + (status === 429 ? "：签到服务限流，请稍后重试。" : "：签到服务暂时不可用，请稍后重试。"));
+    }
+    if (status === 401 || status === 403) throw failure("auth", "登录已失效，请重新获取Token。");
+    if (status < 200 || status >= 300) throw failure("http", "HTTP " + status + "：请求失败，请稍后重试。");
+    let body;
+    try { body = JSON.parse(response.body); } catch (error) {
+      throw failure("format", "接口返回无法解析，请在App核对状态；可能需要更新脚本。");
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw failure("format", "接口返回结构发生变化，请更新脚本。");
+    if (isAuthError(body)) throw failure("auth", "登录已失效，请重新获取Token。");
+    return { body: body, freshToken: refreshedToken(response.headers) };
   }
-
-  const http = {};
-  methods.forEach(
-    (method) =>
-      (http[method.toLowerCase()] = (options) => send(method, options))
-  );
-  return http;
 }
 
-function API(name = "untitled", debug = false) {
-  const { isQX, isLoon, isSurge, isNode, isJSBox, isScriptable } = ENV();
-  return new (class {
-    constructor(name, debug) {
-      this.name = name;
-      this.debug = debug;
-
-      this.http = HTTP();
-      this.env = ENV();
-
-      this.node = (() => {
-        if (isNode) {
-          const fs = require("fs");
-
-          return {
-            fs,
-          };
-        } else {
-          return null;
-        }
-      })();
-      this.initCache();
-
-      const delay = (t, v) =>
-        new Promise(function (resolve) {
-          setTimeout(resolve.bind(null, v), t);
-        });
-
-      Promise.prototype.delay = function (t) {
-        return this.then(function (v) {
-          return delay(t, v);
-        });
-      };
-    }
-
-    // persistence
-    // initialize cache
-    initCache() {
-      if (isQX) this.cache = JSON.parse($prefs.valueForKey(this.name) || "{}");
-      if (isLoon || isSurge)
-        this.cache = JSON.parse($persistentStore.read(this.name) || "{}");
-
-      if (isNode) {
-        // create a json for root cache
-        let fpath = "root.json";
-        if (!this.node.fs.existsSync(fpath)) {
-          this.node.fs.writeFileSync(
-            fpath,
-            JSON.stringify({}),
-            {
-              flag: "wx",
-            },
-            (err) => console.log(err)
-          );
-        }
-        this.root = {};
-
-        // create a json file with the given name if not exists
-        fpath = `${this.name}.json`;
-        if (!this.node.fs.existsSync(fpath)) {
-          this.node.fs.writeFileSync(
-            fpath,
-            JSON.stringify({}),
-            {
-              flag: "wx",
-            },
-            (err) => console.log(err)
-          );
-          this.cache = {};
-        } else {
-          this.cache = JSON.parse(
-            this.node.fs.readFileSync(`${this.name}.json`)
-          );
-        }
-      }
-    }
-
-    // store cache
-    persistCache() {
-      const data = JSON.stringify(this.cache, null, 2);
-      if (isQX) $prefs.setValueForKey(data, this.name);
-      if (isLoon || isSurge) $persistentStore.write(data, this.name);
-      if (isNode) {
-        this.node.fs.writeFileSync(
-          `${this.name}.json`,
-          data,
-          {
-            flag: "w",
-          },
-          (err) => console.log(err)
-        );
-        this.node.fs.writeFileSync(
-          "root.json",
-          JSON.stringify(this.root, null, 2),
-          {
-            flag: "w",
-          },
-          (err) => console.log(err)
-        );
-      }
-    }
-
-    write(data, key) {
-      this.log(`SET ${key}`);
-      if (key.indexOf("#") !== -1) {
-        key = key.substr(1);
-        if (isSurge || isLoon) {
-          return $persistentStore.write(data, key);
-        }
-        if (isQX) {
-          return $prefs.setValueForKey(data, key);
-        }
-        if (isNode) {
-          this.root[key] = data;
-        }
-      } else {
-        this.cache[key] = data;
-      }
-      this.persistCache();
-    }
-
-    read(key) {
-      this.log(`READ ${key}`);
-      if (key.indexOf("#") !== -1) {
-        key = key.substr(1);
-        if (isSurge || isLoon) {
-          return $persistentStore.read(key);
-        }
-        if (isQX) {
-          return $prefs.valueForKey(key);
-        }
-        if (isNode) {
-          return this.root[key];
-        }
-      } else {
-        return this.cache[key];
-      }
-    }
-
-    delete(key) {
-      this.log(`DELETE ${key}`);
-      if (key.indexOf("#") !== -1) {
-        key = key.substr(1);
-        if (isSurge || isLoon) {
-          return $persistentStore.write(null, key);
-        }
-        if (isQX) {
-          return $prefs.removeValueForKey(key);
-        }
-        if (isNode) {
-          delete this.root[key];
-        }
-      } else {
-        delete this.cache[key];
-      }
-      this.persistCache();
-    }
-
-    // notification
-    notify(title, subtitle = "", content = "", options = {}) {
-      const openURL = options["open-url"];
-      const mediaURL = options["media-url"];
-
-      if (isQX) $notify(title, subtitle, content, options);
-      if (isSurge) {
-        $notification.post(
-          title,
-          subtitle,
-          content + `${mediaURL ? "\n多媒体:" + mediaURL : ""}`,
-          {
-            url: openURL,
-          }
-        );
-      }
-      if (isLoon) {
-        let opts = {};
-        if (openURL) opts["openUrl"] = openURL;
-        if (mediaURL) opts["mediaUrl"] = mediaURL;
-        if (JSON.stringify(opts) === "{}") {
-          $notification.post(title, subtitle, content);
-        } else {
-          $notification.post(title, subtitle, content, opts);
-        }
-      }
-      if (isNode || isScriptable) {
-        const content_ =
-          content +
-          (openURL ? `\n点击跳转: ${openURL}` : "") +
-          (mediaURL ? `\n多媒体: ${mediaURL}` : "");
-        if (isJSBox) {
-          const push = require("push");
-          push.schedule({
-            title: title,
-            body: (subtitle ? subtitle + "\n" : "") + content_,
-          });
-        } else {
-          console.log(`${title}\n${subtitle}\n${content_}\n\n`);
-        }
-      }
-    }
-
-    // other helper functions
-    log(msg) {
-      if (this.debug) console.log(`[${this.name}] LOG: ${this.stringify(msg)}`);
-    }
-
-    info(msg) {
-      console.log(`[${this.name}] INFO: ${this.stringify(msg)}`);
-    }
-
-    error(msg) {
-      console.log(`[${this.name}] ERROR: ${this.stringify(msg)}`);
-    }
-
-    wait(millisec) {
-      return new Promise((resolve) => setTimeout(resolve, millisec));
-    }
-
-    done(value = {}) {
-      if (isQX || isLoon || isSurge) {
-        $done(value);
-      } else if (isNode && !isJSBox) {
-        if (typeof $context !== "undefined") {
-          $context.headers = value.headers;
-          $context.statusCode = value.statusCode;
-          $context.body = value.body;
-        }
-      }
-    }
-
-    stringify(obj_or_str) {
-      if (typeof obj_or_str === "string" || obj_or_str instanceof String)
-        return obj_or_str;
-      else
-        try {
-          return JSON.stringify(obj_or_str, null, 2);
-        } catch (err) {
-          return "[object Object]";
-        }
-    }
-  })(name, debug);
+function isAuthError(body) {
+  const codes = [String(body.code), String(body.businessCode)];
+  return codes.some(function (code) { return ["401", "403", "1003"].indexOf(code) !== -1; }) ||
+    /unauthorized|token.{0,8}(失效|过期|错误)|未登录|未授权|重新登录|登录.{0,6}(失效|过期)/i.test(String(body.message || body.responseDes || body.error || ""));
 }
 
-//以下代码已失效
-/*function checkprize(num) {
-  var sk = $.body.replace(/.*?sk\=/, "");
-  const url3 = `https://newactivity.huazhu.com/v1/pointStore/taskInfo?taskId=${num}&sk=${sk}`;
-  const headers3 = {
-    Origin: `https://campaign.huazhu.com`,
-    Accept: `application/json, text/plain, * /*`,
-    Connection: `keep-alive`,
-    "Content-Type": `application/x-www-form-urlencoded`,
-    fp: $.fp,
-    Host: `newactivity.huazhu.com`,
-    "User-Agent": `HUAZHU/ios/iPhone12,1/14.6/8.0.60/Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`,
-    Referer: `https://campaign.huazhu.com/pointsShop/`,
-    "Accept-Language": `zh-cn`,
-    "Accept-Encoding": `gzip, deflate, br`,
-  };
-  const myRequest3 = {
-    url: url3,
-    headers: headers3,
-  };
-  return $.http.get(myRequest3).then((response) => {
-    if (response.statusCode == 200) {
-      if (JSON.parse(response.body).code == 200) {
-        var list = JSON.parse(response.body).data.taskPrizes;
-        var info = JSON.parse(response.body).data.buttonInfo;
-        var name = "";
-        for (var i = 0; i < list.length; i++) {
-          name = name + list[i].prizeInfo + " ";
-        }
-        if (info != null && info == "已领取") {
-          $.log(info + "：" + name);
-        } else if (info != null && info == "去完成") {
-          $.log("请继续签到以获得：" + name);
-        } else if (info != null && info == "立即领取") {
-          var id = JSON.parse(response.body).data.taskRecordId;
-          $.prizeid.push(id);
-          $.log("准备尝试领取：" + name);
-        } else {
-          $.log(JSON.parse(response.body).data);
-        }
-      } else {
-        $.log("查询奖励失败，原因：" + JSON.parse(response.body).msg);
-        return;
-      }
-    } else {
-      $.error(JSON.stringify(response));
-      throw new ERR.ParseError("查询奖励错误，请检查日志，稍后再试");
-    }
-  });
+function isSuccess(body) {
+  return String(body.code) === "200" || String(body.businessCode) === "1000";
 }
 
-async function getprize(id) {
-  var sk = $.body.replace(/.*?sk\=/, "");
-  const url4 = `https://newactivity.huazhu.com/v1/pointStore/sendPrize?taskRecordId=${id}&sk=${sk}`;
-  const headers4 = {
-    Origin: `https://campaign.huazhu.com`,
-    Accept: `application/json, text/plain, * /*`,
-    Connection: `keep-alive`,
-    "Content-Type": `application/x-www-form-urlencoded`,
-    fp: $.fp,
-    Host: `newactivity.huazhu.com`,
-    "User-Agent": `HUAZHU/ios/iPhone12,1/14.6/8.0.5/Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`,
-    Referer: `https://campaign.huazhu.com/pointsShop/`,
-    "Accept-Language": `zh-cn`,
-    "Accept-Encoding": `gzip, deflate, br`,
-  };
-  const headers5 = {
-    Origin: `https://campaign.huazhu.com`,
-    "Access-Control-Request-Headers": `fp`,
-    Connection: `keep-alive`,
-    Accept: `* /*`,
-    Referer: `https://campaign.huazhu.com/`,
-    Host: `newactivity.huazhu.com`,
-    "User-Agent": `HUAZHU/ios/iPhone12,1/14.6/8.0.60/HUAZHU/ios/iPhone12,1/14.6/8.0.60/Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`,
-    "Accept-Language": `zh-cn`,
-    "Accept-Encoding": `gzip, deflate, br`,
-    "Access-Control-Request-Method": `GET`,
-  };
-  const myRequest4 = {
-    url: url4,
-    headers: headers4,
-  };
-  const myRequest5 = {
-    url: url4,
-    headers: headers5,
-  };
-  await $.http.options(myRequest5).then((response) => {
-    $.log(response);
-    $.log("尝试领取完成");
-  });
-  return $.http.get(myRequest4).then((response) => {
-    var body = JSON.parse(response.body);
-    if (response.statusCode == 200) {
-      if (body.success == true) {
-        var prize = body.data;
-        for (var i = 0; i < prize.length; i++) {
-          $.getprize = $.getprize + prize[i].prizeInfo;
-        }
-      }
-    } else {
-      $.error(JSON.stringify(response));
-      throw new ERR.ParseError("领取奖励错误，请检查日志，稍后再试");
+function isAlreadySigned(body) {
+  return String(body.code) === "5004" || String(body.businessCode) === "5010" ||
+    /今日已签到|今天已签到|已经签到|重复签到|请勿重复签到/.test(String(body.message || body.responseDes || ""));
+}
+
+function signedToday(content) {
+  return content.signToday === true || content.signToday === 1 || content.signToday === "1" || content.signToday === "true";
+}
+
+async function queryStatus(account, store) {
+  const response = await requestApi("/game/sign_header", account, store);
+  const body = response.body;
+  if (!isSuccess(body) || !body.content || typeof body.content !== "object" || Array.isArray(body.content)) {
+    throw failure("business", "签到状态查询失败：" + safeText(body.message || body.responseDes || "接口返回未知状态"));
+  }
+  saveRenewedToken(response, account, store);
+  return body.content;
+}
+
+function summary(content) {
+  const lines = [];
+  if (content.memberPoint !== undefined && content.memberPoint !== null) lines.push("当前积分：" + safeText(content.memberPoint));
+  if (content.yearSignInCount !== undefined && content.yearSignInCount !== null) lines.push("今年累计签到：" + safeText(content.yearSignInCount) + "天");
+  return lines;
+}
+
+async function signAccount(account, store) {
+  const before = await queryStatus(account, store);
+  if (signedToday(before)) return { title: "今日已签到 ✅", ok: true, lines: summary(before) };
+  const response = await requestApi("/game/sign_in?date=" + Math.floor(Date.now() / 1000), account, store);
+  const body = response.body;
+  const already = isAlreadySigned(body);
+  if (!already && !isSuccess(body)) throw failure("business", "签到失败：" + safeText(body.message || body.responseDes || "接口返回未知状态"));
+  saveRenewedToken(response, account, store);
+  let after;
+  try { after = await queryStatus(account, store); } catch (error) {
+    return { title: already ? "今日已签到 ✅" : "结果待确认 ⚠️", ok: already,
+      lines: [already ? "接口确认今日已签到。" : "签到接口已返回，但无法复核签到状态，请在App核对。", safeText(error.message)] };
+  }
+  if (!signedToday(after)) return { title: "结果待确认 ⚠️", ok: false, lines: ["签到接口已返回，但状态未确认今日已签，请在App核对。"].concat(summary(after)) };
+  const content = body.content || {};
+  const lines = summary(after);
+  if (!already && content.signResult !== false && content.point !== undefined && content.point !== null) lines.unshift("本次签到积分：" + safeText(content.point));
+  return { title: already || content.signResult === false ? "今日已签到 ✅" : "签到成功 🎉", ok: true, lines: lines };
+}
+
+async function runTask() {
+  deadline = Date.now() + TASK_BUDGET_MS;
+  const store = readStore();
+  if (!store.tokens.length) {
+    notify("尚未获取Token ❌", "请开启重写和MitM，进入华住会App/微信小程序签到页，等待Token获取成功通知。");
+    return;
+  }
+  const results = [];
+  for (let index = 0; index < store.tokens.length; index += 1) {
+    if (remainingTime() < 1000) {
+      results.push({ title: "执行时间不足 ⚠️", ok: false, lines: ["剩余 " + (store.tokens.length - index) + " 个账号未执行，请稍后手动运行。"] });
+      break;
     }
-  });
-} */
+    const account = { token: store.tokens[index], index: index, notes: [] };
+    let result;
+    try { result = await signAccount(account, store); } catch (error) {
+      result = { title: error.kind === "auth" ? "登录已失效 ❌" : "签到失败 ❌", ok: false, lines: [safeText(error.message)] };
+    }
+    result.lines = result.lines.concat(account.notes);
+    result.number = index + 1;
+    results.push(result);
+  }
+  if (store.tokens.length === 1) notify(results[0].title, results[0].lines.join("\n"));
+  else notify(results.every(function (result) { return result.ok; }) ? "全部账号已完成 ✅" : "部分账号需关注 ⚠️",
+    results.map(function (result) { return (result.number ? "账号" + result.number + "：" : "") + result.title + "\n" + result.lines.join("\n"); }).join("\n\n"));
+}
+
+if (typeof $request !== "undefined" && $request) {
+  try { captureToken(); } catch (error) { notify("Token获取失败 ❌", "请重新打开签到页，检查本机存储和脚本配置。"); }
+  finally { finish(); }
+} else {
+  runTask().catch(function (error) { notify("任务未完成 ❌", safeText(error.message)); }).finally(finish);
+}
