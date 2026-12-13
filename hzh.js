@@ -1,6 +1,6 @@
 /**
  * 华住会每日签到（Quantumult X）
- * Copyright (C) 2026 Dimlitter
+ * Copyright (C) 2026 
  * Copyright (C) 2026 d539834401 — Quantumult X adaptation
  * SPDX-License-Identifier: GPL-3.0-only
  * License: licenses/huazhu-GPL-3.0.txt
@@ -12,8 +12,8 @@
  * 签到前后查询状态；429/5xx/网络异常最多短重试一次，长 Retry-After 留待下次运行。
  * 续发 userToken 仅在服务器实际返回 Set-Cookie 时保存，不保证自动续期。
  * 此移植经过模拟 QX 测试，尚未使用真实账号验证。
- *重写  ^https:\/\/appgw\.huazhu\.com\/game\/(?:sign_header|sign_in)(?:\?.*)?$ url script-request-header huazhu_signin.js
- *重写  ^https:\/\/hweb-personalcenter\.huazhu\.com\/login\/autoLogin(?:\?.*)?$ url script-request-header huazhu_signin.js
+ *重写  ^https:\/\/appgw\.huazhu\.com\/game\/(?:sign_header|sign_in)(?:\?.*)?$ url script-request-header https://raw.githubusercontent.com/kz8418/master/refs/heads/main/hzh.js
+ *重写  ^https:\/\/hweb-personalcenter\.huazhu\.com\/login\/autoLogin(?:\?.*)?$ url script-request-header https://raw.githubusercontent.com/kz8418/master/refs/heads/main/hzh.js
 
 const SCRIPT_NAME = "华住会签到";
 const STORE_TOKEN = "huazhu_signin_token";
